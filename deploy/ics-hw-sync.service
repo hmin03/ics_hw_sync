@@ -1,0 +1,24 @@
+[Unit]
+Description=ICS Homework to Vikunja Sync Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ics-hw-sync
+Group=ics-hw-sync
+ExecStart=/opt/ics-hw-sync/.venv/bin/ics-hw-sync --config /etc/ics-hw-sync/config.yaml
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ics-hw-sync
+
+[Install]
+WantedBy=multi-user.target

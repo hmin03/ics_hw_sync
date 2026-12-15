@@ -1,0 +1,565 @@
+"""Core sync engine coordinating ICS feeds, SQLite state, and per-user Vikunja clients."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+from .config import AppConfig, FeedConfig, VikunjaUserConfig
+from .fetcher import ICSFetcher
+from .nlp import SpacyNLPExtractor
+from .parser import ExtractedHomework, parse_ics_homework
+from .state import StateStore, SyncedTaskRecord
+from .vikunja import VikunjaAPIError, VikunjaClient
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ResolvedUser:
+    config: VikunjaUserConfig
+    client: VikunjaClient
+    project_id: int
+    project_title: str
+    assignee_user_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class SyncSummary:
+    feeds_processed: int = 0
+    feeds_skipped_not_modified: int = 0
+    created: int = 0
+    updated: int = 0
+    cancelled: int = 0
+    deleted: int = 0
+    unchanged: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+def compute_dedupe_key(
+    user_name: str,
+    feed_id: str,
+    event_uid: str,
+    occurrence_key: str,
+    item_index: int,
+) -> str:
+    raw = f"{user_name}|{feed_id}|{event_uid}|{occurrence_key}|{item_index}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_content_hash(title: str, due_date_utc: str, description: str) -> str:
+    raw = f"{title}|{due_date_utc}|{description}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class SyncEngine:
+    """Orchestrates polling ICS feeds and syncing homework into per-user Vikunja projects."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        state: StateStore,
+        *,
+        fetcher: ICSFetcher | None = None,
+        client_factory: Callable[[VikunjaUserConfig], VikunjaClient] | None = None,
+        nlp_extractor: SpacyNLPExtractor | None = None,
+    ) -> None:
+        self.config = config
+        self.state = state
+        self._owns_fetcher = fetcher is None
+        self.fetcher = fetcher or ICSFetcher(
+            timeout_seconds=config.polling.request_timeout_seconds
+        )
+        self._client_factory = client_factory or self._default_client_factory
+        if nlp_extractor is not None:
+            self.nlp_extractor: SpacyNLPExtractor | None = nlp_extractor
+        elif config.nlp.enabled:
+            self.nlp_extractor = SpacyNLPExtractor(config.nlp, config.extraction)
+        else:
+            self.nlp_extractor = None
+        self._users: dict[str, ResolvedUser] = {}
+
+    def _default_client_factory(self, user: VikunjaUserConfig) -> VikunjaClient:
+        return VikunjaClient(
+            base_url=self.config.vikunja.url,
+            api_token=self.config.vikunja.effective_token(user),
+            timeout_seconds=self.config.polling.request_timeout_seconds,
+        )
+
+    def close(self) -> None:
+        if self._owns_fetcher:
+            self.fetcher.close()
+        for resolved in self._users.values():
+            resolved.client.close()
+        self._users.clear()
+
+    def initialize_users(self) -> None:
+        """Validate tokens and resolve Vikunja projects (and optional usernames) for all users."""
+        for user in self.config.vikunja.users:
+            if user.name in self._users:
+                continue
+            client = self._client_factory(user)
+            project_name = self.config.vikunja.effective_project_name(user)
+            project_id, project_title = client.resolve_project(
+                project_name=project_name,
+                project_id=user.project_id,
+                create_missing=self.config.vikunja.create_missing_projects,
+            )
+            raw_assignees = user.effective_assignees()
+            assignee_ids = client.resolve_assignees(raw_assignees) if raw_assignees else []
+
+            self._users[user.name] = ResolvedUser(
+                config=user,
+                client=client,
+                project_id=project_id,
+                project_title=project_title,
+                assignee_user_ids=assignee_ids,
+            )
+            logger.info(
+                "Initialized user %r -> Vikunja project %r (id=%d, assignees=%s)",
+                user.name,
+                project_title,
+                project_id,
+                assignee_ids,
+            )
+
+    def _re_resolve_project(self, resolved: ResolvedUser) -> int:
+        project_name = self.config.vikunja.effective_project_name(resolved.config)
+        project_id, project_title = resolved.client.resolve_project(
+            project_name=project_name,
+            project_id=resolved.config.project_id,
+            create_missing=self.config.vikunja.create_missing_projects,
+        )
+        resolved.project_id = project_id
+        resolved.project_title = project_title
+        return project_id
+
+    def run_once(
+        self,
+        *,
+        dry_run: bool = False,
+        today_override: date | None = None,
+    ) -> SyncSummary:
+        """Execute a single sync pass across all enabled feeds and configured users."""
+        if not dry_run and not self._users:
+            self.initialize_users()
+
+        tz = ZoneInfo(self.config.polling.timezone)
+        today = today_override or datetime.now(tz).date()
+        window_end = today + timedelta(days=self.config.polling.lookahead_days)
+
+        user_cutoffs: dict[str, date] = {}
+        new_users: set[str] = set()
+        for user in self.config.vikunja.users:
+            existing_cutoff = self.state.get_user_cutoff(user.name)
+            if existing_cutoff is None:
+                user_cutoffs[user.name] = today
+                new_users.add(user.name)
+                logger.info(
+                    "First run for user %r: importing homework on or after %s",
+                    user.name,
+                    today.isoformat(),
+                )
+            else:
+                user_cutoffs[user.name] = existing_cutoff
+
+        summary = SyncSummary()
+
+        for feed in self.config.feeds:
+            if not feed.enabled:
+                continue
+
+            subscribed_users = self.config.users_for_feed(feed.id)
+            if not subscribed_users:
+                logger.warning("Feed %r has no subscribed users; skipping", feed.id)
+                continue
+
+            # Bypass 304 cache if any subscribed user is on their first run or in dry-run mode
+            use_cache = not dry_run and not any(u.name in new_users for u in subscribed_users)
+            cache = self.state.get_feed_cache(feed.id) if use_cache else None
+
+            try:
+                fetch_res = self.fetcher.fetch(
+                    feed.url,
+                    etag=cache.etag if cache else None,
+                    last_modified=cache.last_modified if cache else None,
+                    use_cache=use_cache,
+                )
+            except Exception as exc:
+                msg = f"Failed to fetch feed {feed.id!r}: {exc}"
+                logger.error(msg)
+                summary.errors.append(msg)
+                continue
+
+            if fetch_res.not_modified:
+                logger.debug("Feed %r not modified (HTTP 304)", feed.id)
+                summary.feeds_skipped_not_modified += 1
+                continue
+
+            assert fetch_res.content is not None
+            min_window_start = min(user_cutoffs[u.name] for u in subscribed_users)
+
+            try:
+                parsed = parse_ics_homework(
+                    fetch_res.content,
+                    feed_id=feed.id,
+                    fallback_feed_name=feed.name,
+                    window_start=min_window_start,
+                    window_end=window_end,
+                    default_timezone=self.config.polling.timezone,
+                    default_due_hour=self.config.vikunja.default_due_hour,
+                    extraction_config=self.config.extraction,
+                    nlp_extractor=self.nlp_extractor,
+                )
+            except Exception as exc:
+                msg = f"Failed to parse feed {feed.id!r}: {exc}"
+                logger.error(msg)
+                summary.errors.append(msg)
+                continue
+
+            summary.feeds_processed += 1
+            label_title = feed.label or parsed.calendar_name or feed.name
+
+            feed_had_user_error = False
+            for user in subscribed_users:
+                user_cutoff = user_cutoffs[user.name]
+                user_items = [it for it in parsed.items if it.occurrence_date >= user_cutoff]
+                try:
+                    if dry_run:
+                        self._sync_user_feed_dry_run(
+                            user=user,
+                            feed=feed,
+                            label_title=label_title,
+                            items=user_items,
+                            summary=summary,
+                        )
+                    else:
+                        resolved = self._users[user.name]
+                        self._sync_user_feed(
+                            resolved=resolved,
+                            feed=feed,
+                            label_title=label_title,
+                            items=user_items,
+                            window_start=user_cutoff,
+                            window_end=window_end,
+                            summary=summary,
+                        )
+                except Exception as exc:
+                    feed_had_user_error = True
+                    msg = f"Failed syncing feed {feed.id!r} for user {user.name!r}: {exc}"
+                    logger.error(msg)
+                    summary.errors.append(msg)
+
+            if not dry_run and not feed_had_user_error:
+                self.state.set_feed_cache(feed.id, fetch_res.etag, fetch_res.last_modified)
+
+        if not dry_run:
+            for user_name in new_users:
+                self.state.set_user_cutoff(user_name, user_cutoffs[user_name])
+
+        logger.info(
+            "Sync complete: feeds=%d (304=%d) created=%d updated=%d cancelled=%d deleted=%d unchanged=%d errors=%d",
+            summary.feeds_processed,
+            summary.feeds_skipped_not_modified,
+            summary.created,
+            summary.updated,
+            summary.cancelled,
+            summary.deleted,
+            summary.unchanged,
+            len(summary.errors),
+        )
+        return summary
+
+    def _sync_user_feed_dry_run(
+        self,
+        *,
+        user: VikunjaUserConfig,
+        feed: FeedConfig,
+        label_title: str,
+        items: list[ExtractedHomework],
+        summary: SyncSummary,
+    ) -> None:
+        for item in items:
+            dedupe_key = compute_dedupe_key(
+                user.name, feed.id, item.event_uid, item.occurrence_key, item.item_index
+            )
+            content_hash = compute_content_hash(item.title, item.due_date_utc, item.description)
+            existing = self.state.get_synced_task(dedupe_key)
+            if existing is None:
+                logger.info(
+                    "[DRY-RUN] CREATE user=%s project=%s label=%r assignees=%s due=%s title=%r",
+                    user.name,
+                    self.config.vikunja.effective_project_name(user),
+                    label_title,
+                    user.effective_assignees(),
+                    item.due_date_utc,
+                    item.title,
+                )
+                summary.created += 1
+            elif existing.content_hash != content_hash and self.config.sync.update_existing_tasks:
+                logger.info(
+                    "[DRY-RUN] UPDATE user=%s task_id=%d label=%r due=%s title=%r",
+                    user.name,
+                    existing.vikunja_task_id,
+                    label_title,
+                    item.due_date_utc,
+                    item.title,
+                )
+                summary.updated += 1
+            else:
+                summary.unchanged += 1
+
+    def _sync_user_feed(
+        self,
+        *,
+        resolved: ResolvedUser,
+        feed: FeedConfig,
+        label_title: str,
+        items: list[ExtractedHomework],
+        window_start: date,
+        window_end: date,
+        summary: SyncSummary,
+    ) -> None:
+        user_name = resolved.config.name
+        client = resolved.client
+        seen_keys: set[str] = set()
+        label_id: int | None = None
+
+        for item in items:
+            dedupe_key = compute_dedupe_key(
+                user_name, feed.id, item.event_uid, item.occurrence_key, item.item_index
+            )
+            seen_keys.add(dedupe_key)
+            content_hash = compute_content_hash(item.title, item.due_date_utc, item.description)
+            existing = self.state.get_synced_task(dedupe_key)
+
+            if existing is None:
+                task = self._create_task_with_project_recovery(resolved, item)
+                task_id = int(task["id"])
+
+                # Persist immediately after task creation so a label/assignee API error
+                # (e.g. missing token scope) can never cause duplicate tasks on the next poll.
+                self.state.upsert_synced_task(
+                    dedupe_key=dedupe_key,
+                    user_name=user_name,
+                    feed_id=feed.id,
+                    event_uid=item.event_uid,
+                    occurrence_key=item.occurrence_key,
+                    occurrence_date=item.occurrence_date,
+                    item_index=item.item_index,
+                    content_hash=content_hash,
+                    vikunja_project_id=resolved.project_id,
+                    vikunja_task_id=task_id,
+                    status="active",
+                )
+
+                try:
+                    if label_id is None:
+                        label_id = client.ensure_label(label_title, hex_color=feed.label_color)
+                    client.attach_label(task_id, label_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Created task #%d (user=%s), but failed to attach label %r: %s",
+                        task_id,
+                        user_name,
+                        label_title,
+                        exc,
+                    )
+
+                for uid in resolved.assignee_user_ids:
+                    try:
+                        client.assign_user(task_id, uid)
+                    except Exception as exc:
+                        logger.warning(
+                            "Created task #%d (user=%s), but failed to assign user_id=%d: %s",
+                            task_id,
+                            user_name,
+                            uid,
+                            exc,
+                        )
+
+                logger.info(
+                    "Created task #%d for user=%s project=%r label=%r title=%r",
+                    task_id,
+                    user_name,
+                    resolved.project_title,
+                    label_title,
+                    item.title,
+                )
+                summary.created += 1
+                continue
+
+            if existing.status == "deleted_upstream":
+                summary.unchanged += 1
+                continue
+
+            if existing.content_hash == content_hash and existing.status == "active":
+                summary.unchanged += 1
+                continue
+
+            if not self.config.sync.update_existing_tasks:
+                summary.unchanged += 1
+                continue
+
+            self._update_existing_task(
+                resolved=resolved,
+                existing=existing,
+                item=item,
+                content_hash=content_hash,
+                summary=summary,
+            )
+
+        # Detect homework items removed or cancelled by the teacher within the active window
+        active_records = self.state.get_active_tasks_for_user_feed(
+            user_name, feed.id, min_occurrence_date=window_start
+        )
+        for rec in active_records:
+            rec_date = date.fromisoformat(rec.occurrence_date)
+            if rec_date > window_end:
+                continue
+            if rec.dedupe_key in seen_keys:
+                continue
+            self._handle_removed_task(resolved=resolved, record=rec, summary=summary)
+
+    def _create_task_with_project_recovery(
+        self,
+        resolved: ResolvedUser,
+        item: ExtractedHomework,
+    ) -> dict:
+        try:
+            return resolved.client.create_task(
+                resolved.project_id,
+                title=item.title,
+                description=item.description,
+                due_date=item.due_date_utc,
+            )
+        except VikunjaAPIError as exc:
+            if exc.status_code == 404:
+                logger.warning(
+                    "Project %d returned 404 for user %r; re-resolving project",
+                    resolved.project_id,
+                    resolved.config.name,
+                )
+                new_id = self._re_resolve_project(resolved)
+                return resolved.client.create_task(
+                    new_id,
+                    title=item.title,
+                    description=item.description,
+                    due_date=item.due_date_utc,
+                )
+            raise
+
+    def _update_existing_task(
+        self,
+        *,
+        resolved: ResolvedUser,
+        existing: SyncedTaskRecord,
+        item: ExtractedHomework,
+        content_hash: str,
+        summary: SyncSummary,
+    ) -> None:
+        client = resolved.client
+        current = client.get_task(existing.vikunja_task_id)
+        if current is None:
+            logger.warning(
+                "Task #%d for user %r no longer exists in Vikunja; marking deleted_upstream",
+                existing.vikunja_task_id,
+                resolved.config.name,
+            )
+            self.state.mark_task_status(existing.dedupe_key, "deleted_upstream")
+            summary.unchanged += 1
+            return
+
+        if current.get("done") and not self.config.sync.update_completed_tasks:
+            logger.info(
+                "Skipping update for completed task #%d (user=%s)",
+                existing.vikunja_task_id,
+                resolved.config.name,
+            )
+            summary.unchanged += 1
+            return
+
+        # Vikunja v1 POST /tasks/{id} replaces the full object; merge into fetched task
+        merged = dict(current)
+        merged["title"] = item.title
+        merged["description"] = item.description
+        merged["due_date"] = item.due_date_utc
+
+        client.update_task(existing.vikunja_task_id, merged)
+        self.state.upsert_synced_task(
+            dedupe_key=existing.dedupe_key,
+            user_name=existing.user_name,
+            feed_id=existing.feed_id,
+            event_uid=item.event_uid,
+            occurrence_key=item.occurrence_key,
+            occurrence_date=item.occurrence_date,
+            item_index=item.item_index,
+            content_hash=content_hash,
+            vikunja_project_id=existing.vikunja_project_id,
+            vikunja_task_id=existing.vikunja_task_id,
+            status="active",
+        )
+        logger.info(
+            "Updated task #%d for user=%s title=%r due=%s",
+            existing.vikunja_task_id,
+            resolved.config.name,
+            item.title,
+            item.due_date_utc,
+        )
+        summary.updated += 1
+
+    def _handle_removed_task(
+        self,
+        *,
+        resolved: ResolvedUser,
+        record: SyncedTaskRecord,
+        summary: SyncSummary,
+    ) -> None:
+        policy = self.config.sync.on_removed_homework
+        if policy == "ignore":
+            return
+
+        client = resolved.client
+        if policy == "delete":
+            client.delete_task(record.vikunja_task_id)
+            self.state.delete_synced_task(record.dedupe_key)
+            logger.info(
+                "Deleted removed homework task #%d for user=%s",
+                record.vikunja_task_id,
+                resolved.config.name,
+            )
+            summary.deleted += 1
+            return
+
+        # Default: mark_cancelled
+        current = client.get_task(record.vikunja_task_id)
+        if current is None:
+            self.state.mark_task_status(record.dedupe_key, "deleted_upstream")
+            return
+
+        if current.get("done") and not self.config.sync.update_completed_tasks:
+            self.state.mark_task_status(record.dedupe_key, "cancelled")
+            return
+
+        merged = dict(current)
+        title = str(merged.get("title", ""))
+        if not title.startswith("[Cancelled] "):
+            merged["title"] = f"[Cancelled] {title}"
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        desc = str(merged.get("description", ""))
+        note = f"\n\n[ics-hw-sync {now_utc}] Homework removed or cancelled on source calendar."
+        if "Homework removed or cancelled on source calendar." not in desc:
+            merged["description"] = desc + note
+
+        client.update_task(record.vikunja_task_id, merged)
+        self.state.mark_task_status(record.dedupe_key, "cancelled")
+        logger.info(
+            "Marked task #%d as [Cancelled] for user=%s",
+            record.vikunja_task_id,
+            resolved.config.name,
+        )
+        summary.cancelled += 1

@@ -1,0 +1,261 @@
+"""SQLite persistence for per-user cutoffs, synced tasks, and HTTP feed caches."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class SyncedTaskRecord:
+    dedupe_key: str
+    user_name: str
+    feed_id: str
+    event_uid: str
+    occurrence_key: str
+    occurrence_date: str
+    item_index: int
+    content_hash: str
+    vikunja_project_id: int
+    vikunja_task_id: int
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class FeedCacheRecord:
+    feed_id: str
+    etag: str | None
+    last_modified: str | None
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS user_state (
+    user_name      TEXT PRIMARY KEY,
+    cutoff_date    TEXT NOT NULL,
+    initialized_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS synced_tasks (
+    dedupe_key         TEXT PRIMARY KEY,
+    user_name          TEXT NOT NULL,
+    feed_id            TEXT NOT NULL,
+    event_uid          TEXT NOT NULL,
+    occurrence_key     TEXT NOT NULL,
+    occurrence_date    TEXT NOT NULL,
+    item_index         INTEGER NOT NULL,
+    content_hash       TEXT NOT NULL,
+    vikunja_project_id INTEGER NOT NULL,
+    vikunja_task_id    INTEGER NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'active',
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_synced_tasks_event
+    ON synced_tasks (user_name, feed_id, event_uid, occurrence_key);
+
+CREATE INDEX IF NOT EXISTS idx_synced_tasks_user_feed
+    ON synced_tasks (user_name, feed_id, status);
+
+CREATE TABLE IF NOT EXISTS feed_cache (
+    feed_id       TEXT PRIMARY KEY,
+    etag          TEXT,
+    last_modified TEXT,
+    updated_at    TEXT NOT NULL
+);
+"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class StateStore:
+    """Thin SQLite wrapper for durable sync state."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.executescript(SCHEMA_SQL)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> StateStore:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    # --- Per-user first-run cutoff ---
+
+    def get_user_cutoff(self, user_name: str) -> date | None:
+        row = self._conn.execute(
+            "SELECT cutoff_date FROM user_state WHERE user_name = ?",
+            (user_name,),
+        ).fetchone()
+        if row is None:
+            return None
+        return date.fromisoformat(row["cutoff_date"])
+
+    def set_user_cutoff(self, user_name: str, cutoff_date: date) -> None:
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO user_state (user_name, cutoff_date, initialized_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_name) DO NOTHING
+            """,
+            (user_name, cutoff_date.isoformat(), now),
+        )
+        self._conn.commit()
+
+    # --- Synced tasks ---
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> SyncedTaskRecord:
+        return SyncedTaskRecord(
+            dedupe_key=row["dedupe_key"],
+            user_name=row["user_name"],
+            feed_id=row["feed_id"],
+            event_uid=row["event_uid"],
+            occurrence_key=row["occurrence_key"],
+            occurrence_date=row["occurrence_date"],
+            item_index=row["item_index"],
+            content_hash=row["content_hash"],
+            vikunja_project_id=row["vikunja_project_id"],
+            vikunja_task_id=row["vikunja_task_id"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_synced_task(self, dedupe_key: str) -> SyncedTaskRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM synced_tasks WHERE dedupe_key = ?",
+            (dedupe_key,),
+        ).fetchone()
+        return self._row_to_record(row) if row else None
+
+    def get_active_tasks_for_user_feed(
+        self,
+        user_name: str,
+        feed_id: str,
+        min_occurrence_date: date,
+    ) -> list[SyncedTaskRecord]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM synced_tasks
+            WHERE user_name = ? AND feed_id = ? AND status = 'active'
+              AND occurrence_date >= ?
+            """,
+            (user_name, feed_id, min_occurrence_date.isoformat()),
+        ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def upsert_synced_task(
+        self,
+        *,
+        dedupe_key: str,
+        user_name: str,
+        feed_id: str,
+        event_uid: str,
+        occurrence_key: str,
+        occurrence_date: date,
+        item_index: int,
+        content_hash: str,
+        vikunja_project_id: int,
+        vikunja_task_id: int,
+        status: str = "active",
+    ) -> None:
+        now = _utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO synced_tasks (
+                dedupe_key, user_name, feed_id, event_uid, occurrence_key,
+                occurrence_date, item_index, content_hash,
+                vikunja_project_id, vikunja_task_id, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(dedupe_key) DO UPDATE SET
+                occurrence_date = excluded.occurrence_date,
+                content_hash = excluded.content_hash,
+                vikunja_project_id = excluded.vikunja_project_id,
+                vikunja_task_id = excluded.vikunja_task_id,
+                status = excluded.status,
+                updated_at = excluded.updated_at
+            """,
+            (
+                dedupe_key,
+                user_name,
+                feed_id,
+                event_uid,
+                occurrence_key,
+                occurrence_date.isoformat(),
+                item_index,
+                content_hash,
+                vikunja_project_id,
+                vikunja_task_id,
+                status,
+                now,
+                now,
+            ),
+        )
+        self._conn.commit()
+
+    def mark_task_status(self, dedupe_key: str, status: str) -> None:
+        self._conn.execute(
+            "UPDATE synced_tasks SET status = ?, updated_at = ? WHERE dedupe_key = ?",
+            (status, _utc_now_iso(), dedupe_key),
+        )
+        self._conn.commit()
+
+    def delete_synced_task(self, dedupe_key: str) -> None:
+        self._conn.execute(
+            "DELETE FROM synced_tasks WHERE dedupe_key = ?",
+            (dedupe_key,),
+        )
+        self._conn.commit()
+
+    # --- HTTP feed cache ---
+
+    def get_feed_cache(self, feed_id: str) -> FeedCacheRecord | None:
+        row = self._conn.execute(
+            "SELECT feed_id, etag, last_modified FROM feed_cache WHERE feed_id = ?",
+            (feed_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return FeedCacheRecord(
+            feed_id=row["feed_id"],
+            etag=row["etag"],
+            last_modified=row["last_modified"],
+        )
+
+    def set_feed_cache(
+        self,
+        feed_id: str,
+        etag: str | None,
+        last_modified: str | None,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO feed_cache (feed_id, etag, last_modified, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(feed_id) DO UPDATE SET
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
+                updated_at = excluded.updated_at
+            """,
+            (feed_id, etag, last_modified, _utc_now_iso()),
+        )
+        self._conn.commit()

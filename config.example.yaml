@@ -1,0 +1,105 @@
+# ICS Homework-to-Vikunja Sync Configuration (example)
+# Copy to config.yaml and fill in real values. config.yaml is git-ignored.
+# Restrict file permissions when storing real API tokens: chmod 600 config.yaml
+
+polling:
+  interval_seconds: 900        # Poll every 15 minutes
+  lookahead_days: 7           # How far ahead to expand recurring/future events
+  timezone: "America/Chicago"  # Fallback timezone when an event omits TZID
+  request_timeout_seconds: 20
+
+state:
+  db_path: "/var/lib/ics-hw-sync/state.db"        # In production: /var/lib/ics-hw-sync/state.db
+
+logging:
+  level: "INFO"                # DEBUG, INFO, WARNING, ERROR
+
+sync:
+  update_existing_tasks: true            # Propagate teacher edits to existing Vikunja tasks
+  update_completed_tasks: false          # Do not overwrite tasks already marked done by the user
+  on_removed_homework: "mark_cancelled"  # "mark_cancelled" | "delete" | "ignore"
+
+vikunja:
+  url: "https://vikunja.example.com"     # Base URL of your Vikunja instance (no trailing slash)
+  default_project_name: "Homework"       # Default Vikunja project name for all users
+  create_missing_projects: false         # If true, auto-creates the project when not found
+  default_due_hour: 20                   # Local hour (24h) for all-day event due dates
+  # api_token: "tk_optional_fallback"    # Optional fallback token if not set per user
+
+  # Each user has their own Vikunja project and API token.
+  users:
+    - name: "student1"
+      api_token: "tk_REPLACE_WITH_YOUR_TOKEN"
+      project_name: "Student 1 Homework"           # Optional override of default_project_name
+      assignees: ["student1"]             # Usernames, numeric user IDs, or "self"
+      # project_id: 12                   # Optional: only needed to disambiguate duplicate project names
+      # feeds: ["social-studies", "ela", "spanish", "science", "math"]  # Optional: defaults to all enabled feeds
+    - name: "student2"
+      api_token: "tk_REPLACE_WITH_YOUR_TOKEN"
+      project_name: "Student 2 Homework"           # Optional override of default_project_name
+      assignees: ["student2"]           # Usernames, numeric user IDs, or "self"
+      # project_id: 12                   # Optional: only needed to disambiguate duplicate project names
+      # feeds: ["social-studies", "ela", "spanish", "science", "math"]  # Optional: defaults to all enabled feeds
+extraction:
+  # Case-insensitive markers that introduce homework text
+  markers:
+    - "HW:"
+    - "Homework:"
+    - "Homework -"
+    - "Homework"
+    - "Tarea:"
+
+  # Section headers that terminate a multi-line homework block
+  stop_headers:
+    - "Reminders:"
+    - "Reminder:"
+    - "Coming up:"
+    - "Notes:"
+    - "In class"
+    - "BW:"
+
+  # Ignore extracted homework text matching any of these regexes (case-insensitive)
+  ignore_patterns:
+    - "^no\\s+homework\\.?$"
+    - "^none\\.?$"
+    - "^n/a\\.?$"
+    - "^nothing\\.?$"
+
+  # Split bulleted homework blocks (e.g., "-Read\n-Charge Chromebook") into separate tasks
+  split_bullet_items: true
+
+# spaCy NLP deliverable splitter (separates compound homework lines into distinct tasks)
+nlp:
+  enabled: true
+  spacy_model: "en_core_web_sm"
+  use_extracted_due_dates: true          # Resolve phrases like "due Wednesday" / "due Friday"
+  stated_due_date_offset_days: -1        # Shift stated due dates to the prior day
+
+# ICS feeds. Use the public iCal URL of each Google Calendar (note the %40 before group.calendar.google.com).
+feeds:
+  - id: "social-studies"
+    name: "Social Studies"
+    url: "https://calendar.google.com/calendar/ical/REPLACE_WITH_CALENDAR_ID%40group.calendar.google.com/public/basic.ics"
+    enabled: true
+    # label: "Social Studies"            # Optional: overrides ICS X-WR-CALNAME for the Vikunja tag
+    # label_color: "1976d2"              # Optional: 6-char hex color when auto-creating the label
+
+  - id: "ela"
+    name: "ACC. ELA 26/27"
+    url: "https://calendar.google.com/calendar/ical/REPLACE_WITH_CALENDAR_ID%40group.calendar.google.com/public/basic.ics"
+    enabled: true
+
+  - id: "spanish"
+    name: "Spanish Class"
+    url: "https://calendar.google.com/calendar/ical/REPLACE_WITH_CALENDAR_ID%40group.calendar.google.com/public/basic.ics"
+    enabled: true
+
+  - id: "science"
+    name: "Science Class"
+    url: "https://calendar.google.com/calendar/ical/REPLACE_WITH_CALENDAR_ID%40group.calendar.google.com/public/basic.ics"
+    enabled: true
+
+  - id: "math"
+    name: "Math Class"
+    url: "https://calendar.google.com/calendar/ical/REPLACE_WITH_CALENDAR_ID%40group.calendar.google.com/public/basic.ics"
+    enabled: true
