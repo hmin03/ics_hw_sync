@@ -374,3 +374,261 @@ def test_label_or_assignee_failure_does_not_create_duplicates() -> None:
         assert s2.created == 0
         assert s2.unchanged == 2
         assert len(server.tasks) == 2
+
+
+# --- Content-based matching: bullets added, removed, reordered, or edited ---
+
+FEED_URL = "https://cal.local/science.ics"
+
+
+def _bullets(*titles: str) -> bytes:
+    desc = "Homework:" + "".join(f"\\n- {t}" for t in titles)
+    return _make_ics([("ev-1", "20261202", "Class", desc)])
+
+
+def _single_user_config(on_removed: str = "mark_cancelled") -> AppConfig:
+    cfg = _make_config(on_removed)
+    data = cfg.model_dump()
+    data["vikunja"]["users"] = [data["vikunja"]["users"][0]]  # alex only
+    return AppConfig.model_validate(data)
+
+
+class _Harness:
+    def __init__(self, state: StateStore, *titles: str, on_removed: str = "mark_cancelled") -> None:
+        self.server = FakeVikunjaServer()
+        self.server.add_user("alex", token="tk_alex")
+        self.server.add_user("parent")
+        self.server.add_project("tk_alex", "Alex HW")
+        self.fetcher = StaticFetcher({FEED_URL: _bullets(*titles)})
+        cfg = _single_user_config(on_removed)
+        self.engine = SyncEngine(
+            cfg,
+            state,
+            fetcher=self.fetcher,
+            client_factory=lambda u: self.server.make_client(
+                cfg.vikunja.url, cfg.vikunja.effective_token(u)
+            ),
+        )
+
+    def run(self, *titles: str):
+        if titles:
+            self.fetcher.payloads[FEED_URL] = _bullets(*titles)
+        summary = self.engine.run_once(today_override=date(2026, 12, 1))
+        assert summary.errors == []
+        return summary
+
+    def task_ids_by_title(self) -> dict[str, int]:
+        return {t["title"]: tid for tid, t in self.server.tasks.items()}
+
+
+def test_bullet_inserted_at_top_creates_only_the_new_task() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Math worksheet", "Reading log")
+        h.run()
+        before = h.task_ids_by_title()
+        assert set(before) == {"Math worksheet", "Reading log"}
+
+        s = h.run("Spelling test", "Math worksheet", "Reading log")
+        assert s.created == 1
+        assert s.cancelled == 0
+        after = h.task_ids_by_title()
+        assert set(after) == {"Spelling test", "Math worksheet", "Reading log"}
+        # The original tasks kept their identity and their titles
+        assert after["Math worksheet"] == before["Math worksheet"]
+        assert after["Reading log"] == before["Reading log"]
+
+        # A further poll with the same content is a no-op
+        s = h.run()
+        assert (s.created, s.updated, s.cancelled) == (0, 0, 0)
+        assert s.unchanged == 3
+
+
+def test_bullet_removed_cancels_only_that_task() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Spelling test", "Math worksheet", "Reading log")
+        h.run()
+        before = h.task_ids_by_title()
+
+        s = h.run("Math worksheet", "Reading log")
+        assert s.created == 0
+        assert s.cancelled == 1
+        assert h.server.tasks[before["Spelling test"]]["title"] == "[Cancelled] Spelling test"
+        assert h.server.tasks[before["Math worksheet"]]["title"] == "Math worksheet"
+        assert h.server.tasks[before["Reading log"]]["title"] == "Reading log"
+        assert len(h.server.tasks) == 3
+
+
+def test_bullets_reordered_changes_nothing() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Math worksheet", "Reading log", "Spelling test")
+        h.run()
+        before = h.task_ids_by_title()
+
+        s = h.run("Spelling test", "Math worksheet", "Reading log")
+        assert (s.created, s.cancelled) == (0, 0)
+        assert h.task_ids_by_title() == before
+
+
+def test_minor_edit_updates_existing_task() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Math worksheet p. 12", "Reading log")
+        h.run()
+        before = h.task_ids_by_title()
+
+        # Teacher fixes a page number and moves the bullet to the top
+        s = h.run("Reading log", "Math worksheet p. 12-14")
+        assert (s.created, s.cancelled) == (0, 0)
+        tid = before["Math worksheet p. 12"]
+        assert h.server.tasks[tid]["title"] == "Math worksheet p. 12-14"
+        assert h.server.tasks[before["Reading log"]]["title"] == "Reading log"
+
+        # A later edit is matched against the latest wording
+        s = h.run("Reading log", "Math worksheet pages 12-14")
+        assert (s.created, s.cancelled) == (0, 0)
+        assert h.server.tasks[tid]["title"] == "Math worksheet pages 12-14"
+
+
+def test_insert_and_remove_together_does_not_shift_completed_task() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Math worksheet", "Reading log")
+        h.run()
+        before = h.task_ids_by_title()
+        h.server.tasks[before["Math worksheet"]]["done"] = True
+
+        s = h.run("Science poster", "Math worksheet")
+        assert s.created == 1
+        assert s.cancelled == 1
+        assert h.server.tasks[before["Math worksheet"]]["title"] == "Math worksheet"
+        assert h.server.tasks[before["Reading log"]]["title"] == "[Cancelled] Reading log"
+        assert "Science poster" in h.task_ids_by_title()
+
+
+def test_removed_bullet_restored_reuses_cancelled_task() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Math worksheet", "Reading log")
+        h.run()
+        before = h.task_ids_by_title()
+
+        h.run("Math worksheet")
+        assert h.server.tasks[before["Reading log"]]["title"] == "[Cancelled] Reading log"
+
+        s = h.run("Math worksheet", "Reading log")
+        assert s.created == 0
+        assert h.server.tasks[before["Reading log"]]["title"] == "Reading log"
+        assert len(h.server.tasks) == 2
+
+
+def test_duplicate_titles_in_one_event_get_separate_tasks() -> None:
+    with StateStore(":memory:") as state:
+        h = _Harness(state, "Practice", "Practice")
+        s = h.run()
+        assert s.created == 2
+        s = h.run()
+        assert (s.created, s.unchanged) == (0, 2)
+
+
+LEGACY_SCHEMA = """
+CREATE TABLE synced_tasks (
+    dedupe_key TEXT PRIMARY KEY, user_name TEXT NOT NULL, feed_id TEXT NOT NULL,
+    event_uid TEXT NOT NULL, occurrence_key TEXT NOT NULL, occurrence_date TEXT NOT NULL,
+    item_index INTEGER NOT NULL, content_hash TEXT NOT NULL,
+    vikunja_project_id INTEGER NOT NULL, vikunja_task_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE user_state (
+    user_name TEXT PRIMARY KEY, cutoff_date TEXT NOT NULL, initialized_at TEXT NOT NULL
+);
+"""
+
+
+def _write_legacy_db(db_path, server: FakeVikunjaServer, *titles: str) -> dict[str, int]:
+    """Simulate a database and Vikunja tasks left behind by the position-keyed version."""
+    import sqlite3
+
+    from ics_hw_sync.parser import parse_ics_homework
+    from ics_hw_sync.sync import compute_content_hash, compute_dedupe_key
+
+    cfg = _single_user_config()
+    pid = server.projects["tk_alex"][0]["id"]
+    parsed = parse_ics_homework(
+        _bullets(*titles),
+        feed_id="science",
+        fallback_feed_name="Science",
+        window_start=date(2026, 12, 1),
+        window_end=date(2026, 12, 31),
+        default_timezone=cfg.polling.timezone,
+        default_due_hour=cfg.vikunja.default_due_hour,
+        extraction_config=cfg.extraction,
+    )
+    conn = sqlite3.connect(db_path)
+    conn.executescript(LEGACY_SCHEMA)
+    ids: dict[str, int] = {}
+    for item in parsed.items:
+        tid = server._alloc_id()
+        server.tasks[tid] = {
+            "id": tid,
+            "project_id": pid,
+            "title": item.title,
+            "description": item.description,
+            "due_date": item.due_date_utc,
+            "done": False,
+        }
+        ids[item.title] = tid
+        legacy_key = compute_dedupe_key(
+            "alex", "science", item.event_uid, item.occurrence_key, item.item_index
+        )
+        conn.execute(
+            "INSERT INTO synced_tasks VALUES (?,?,?,?,?,?,?,?,?,?,'active','x','x')",
+            (
+                legacy_key,
+                "alex",
+                "science",
+                item.event_uid,
+                item.occurrence_key,
+                item.occurrence_date.isoformat(),
+                item.item_index,
+                compute_content_hash(item.title, item.due_date_utc, item.description),
+                pid,
+                tid,
+            ),
+        )
+    conn.execute("INSERT INTO user_state VALUES ('alex', '2026-12-01', 'x')")
+    conn.commit()
+    conn.close()
+    return ids
+
+
+def test_upgrade_from_position_keyed_rows_keeps_existing_tasks(tmp_path) -> None:
+    db = tmp_path / "state.db"
+    with StateStore(":memory:") as placeholder:
+        h = _Harness(placeholder, "Math worksheet", "Reading log")
+    old_ids = _write_legacy_db(db, h.server, "Math worksheet", "Reading log")
+
+    with StateStore(db) as state:
+        h.engine.state = state
+        # First run after upgrade with an unchanged calendar is a no-op
+        s = h.run()
+        assert (s.created, s.updated, s.cancelled) == (0, 0, 0)
+        assert s.unchanged == 2
+
+        # From now on, inserting at the top no longer shifts tasks
+        s = h.run("Spelling test", "Math worksheet", "Reading log")
+        assert (s.created, s.cancelled) == (1, 0)
+        for title, tid in old_ids.items():
+            assert h.server.tasks[tid]["title"] == title
+
+
+def test_upgrade_when_teacher_inserted_bullet_before_first_new_sync(tmp_path) -> None:
+    """Legacy rows learn their titles from Vikunja, so even the first run matches by content."""
+    db = tmp_path / "state.db"
+    with StateStore(":memory:") as placeholder:
+        h = _Harness(placeholder, "Math worksheet", "Reading log")
+    old_ids = _write_legacy_db(db, h.server, "Math worksheet", "Reading log")
+
+    with StateStore(db) as state:
+        h.engine.state = state
+        s = h.run("Spelling test", "Math worksheet", "Reading log")
+        assert (s.created, s.cancelled) == (1, 0)
+        for title, tid in old_ids.items():
+            assert h.server.tasks[tid]["title"] == title
+        assert "Spelling test" in h.task_ids_by_title()

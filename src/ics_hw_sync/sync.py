@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 from .config import AppConfig, FeedConfig, VikunjaUserConfig
 from .fetcher import ICSFetcher
+from .matching import MatchResult, match_items_to_records, normalize_match_text
 from .nlp import SpacyNLPExtractor
 from .parser import ExtractedHomework, parse_ics_homework
 from .state import StateStore, SyncedTaskRecord
@@ -45,10 +46,26 @@ def compute_dedupe_key(
     feed_id: str,
     event_uid: str,
     occurrence_key: str,
-    item_index: int,
+    discriminator: int | str,
 ) -> str:
-    raw = f"{user_name}|{feed_id}|{event_uid}|{occurrence_key}|{item_index}"
+    """Stable primary key for a synced task.
+
+    Legacy rows used the bullet position (an int) as the discriminator. New rows
+    use the item's normalized text at creation time; the key never changes after
+    that, even if the teacher later edits the text or moves the bullet. Matching
+    is done by content (see matching.py), not by recomputing this key.
+    """
+    raw = f"{user_name}|{feed_id}|{event_uid}|{occurrence_key}|{discriminator}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _group_by_occurrence(
+    items: list[ExtractedHomework],
+) -> dict[tuple[str, str], list[ExtractedHomework]]:
+    groups: dict[tuple[str, str], list[ExtractedHomework]] = {}
+    for item in items:
+        groups.setdefault((item.event_uid, item.occurrence_key), []).append(item)
+    return groups
 
 
 def compute_content_hash(title: str, due_date_utc: str, description: str) -> str:
@@ -283,35 +300,38 @@ class SyncEngine:
         items: list[ExtractedHomework],
         summary: SyncSummary,
     ) -> None:
-        for item in items:
-            dedupe_key = compute_dedupe_key(
-                user.name, feed.id, item.event_uid, item.occurrence_key, item.item_index
+        for (event_uid, occurrence_key), group in _group_by_occurrence(items).items():
+            result, hashes = self._match_occurrence(
+                user.name, feed.id, event_uid, occurrence_key, group
             )
-            content_hash = compute_content_hash(item.title, item.due_date_utc, item.description)
-            existing = self.state.get_synced_task(dedupe_key)
-            if existing is None:
-                logger.info(
-                    "[DRY-RUN] CREATE user=%s project=%s label=%r assignees=%s due=%s title=%r",
-                    user.name,
-                    self.config.vikunja.effective_project_name(user),
-                    label_title,
-                    user.effective_assignees(),
-                    item.due_date_utc,
-                    item.title,
-                )
-                summary.created += 1
-            elif existing.content_hash != content_hash and self.config.sync.update_existing_tasks:
-                logger.info(
-                    "[DRY-RUN] UPDATE user=%s task_id=%d label=%r due=%s title=%r",
-                    user.name,
-                    existing.vikunja_task_id,
-                    label_title,
-                    item.due_date_utc,
-                    item.title,
-                )
-                summary.updated += 1
-            else:
-                summary.unchanged += 1
+            for (item, existing), content_hash in zip(result.pairs, hashes):
+                if existing is None:
+                    logger.info(
+                        "[DRY-RUN] CREATE user=%s project=%s label=%r assignees=%s due=%s title=%r",
+                        user.name,
+                        self.config.vikunja.effective_project_name(user),
+                        label_title,
+                        user.effective_assignees(),
+                        item.due_date_utc,
+                        item.title,
+                    )
+                    summary.created += 1
+                elif existing.status == "deleted_upstream":
+                    summary.unchanged += 1
+                elif (
+                    existing.content_hash != content_hash or existing.status != "active"
+                ) and self.config.sync.update_existing_tasks:
+                    logger.info(
+                        "[DRY-RUN] UPDATE user=%s task_id=%d label=%r due=%s title=%r",
+                        user.name,
+                        existing.vikunja_task_id,
+                        label_title,
+                        item.due_date_utc,
+                        item.title,
+                    )
+                    summary.updated += 1
+                else:
+                    summary.unchanged += 1
 
     def _sync_user_feed(
         self,
@@ -329,15 +349,22 @@ class SyncEngine:
         seen_keys: set[str] = set()
         label_id: int | None = None
 
-        for item in items:
-            dedupe_key = compute_dedupe_key(
-                user_name, feed.id, item.event_uid, item.occurrence_key, item.item_index
+        matched: list[tuple[ExtractedHomework, SyncedTaskRecord | None, str]] = []
+        for (event_uid, occurrence_key), group in _group_by_occurrence(items).items():
+            result, hashes = self._match_occurrence(
+                user_name, feed.id, event_uid, occurrence_key, group, client=client
             )
-            seen_keys.add(dedupe_key)
-            content_hash = compute_content_hash(item.title, item.due_date_utc, item.description)
-            existing = self.state.get_synced_task(dedupe_key)
+            for (item, existing), content_hash in zip(result.pairs, hashes):
+                matched.append((item, existing, content_hash))
+                if existing is not None:
+                    seen_keys.add(existing.dedupe_key)
+
+        for item, existing, content_hash in matched:
+            match_text = normalize_match_text(item.title)
 
             if existing is None:
+                dedupe_key = self._new_dedupe_key(user_name, feed.id, item, match_text)
+                seen_keys.add(dedupe_key)
                 task = self._create_task_with_project_recovery(resolved, item)
                 task_id = int(task["id"])
 
@@ -355,6 +382,7 @@ class SyncEngine:
                     vikunja_project_id=resolved.project_id,
                     vikunja_task_id=task_id,
                     status="active",
+                    match_text=match_text,
                 )
 
                 try:
@@ -393,6 +421,10 @@ class SyncEngine:
                 summary.created += 1
                 continue
 
+            # Remember the item's current wording and position so the next sync
+            # matches against what the teacher has now, not what they had first.
+            self.state.update_match_info(existing.dedupe_key, match_text, item.item_index)
+
             if existing.status == "deleted_upstream":
                 summary.unchanged += 1
                 continue
@@ -424,6 +456,77 @@ class SyncEngine:
             if rec.dedupe_key in seen_keys:
                 continue
             self._handle_removed_task(resolved=resolved, record=rec, summary=summary)
+
+    def _match_occurrence(
+        self,
+        user_name: str,
+        feed_id: str,
+        event_uid: str,
+        occurrence_key: str,
+        items: list[ExtractedHomework],
+        *,
+        client: VikunjaClient | None = None,
+    ) -> tuple[MatchResult, list[str]]:
+        records = self.state.get_tasks_for_occurrence(
+            user_name, feed_id, event_uid, occurrence_key
+        )
+        if client is not None and any(r.match_text is None for r in records):
+            records = self._backfill_match_text(client, records)
+        hashes = [
+            compute_content_hash(it.title, it.due_date_utc, it.description) for it in items
+        ]
+        return match_items_to_records(items, records, hashes), hashes
+
+    def _backfill_match_text(
+        self,
+        client: VikunjaClient,
+        records: list[SyncedTaskRecord],
+    ) -> list[SyncedTaskRecord]:
+        """One-time upgrade step for rows synced before content matching existed.
+
+        Those rows only know their bullet position, so read the task's title back
+        from Vikunja. That lets the first sync after an upgrade match by content
+        even if the teacher shuffled bullets since the last sync. Rows whose task
+        is gone keep a NULL match_text and fall back to bullet position.
+        """
+        out: list[SyncedTaskRecord] = []
+        for rec in records:
+            if rec.match_text is None:
+                try:
+                    task = client.get_task(rec.vikunja_task_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not read task #%d to backfill its title: %s",
+                        rec.vikunja_task_id,
+                        exc,
+                    )
+                    task = None
+                if task is not None:
+                    title = str(task.get("title", "")).removeprefix("[Cancelled] ")
+                    text = normalize_match_text(title)
+                    if text:
+                        self.state.update_match_info(rec.dedupe_key, text, rec.item_index)
+                        rec = replace(rec, match_text=text)
+            out.append(rec)
+        return out
+
+    def _new_dedupe_key(
+        self,
+        user_name: str,
+        feed_id: str,
+        item: ExtractedHomework,
+        match_text: str,
+    ) -> str:
+        base = f"text:{match_text}"
+        n = 1
+        while True:
+            discriminator = base if n == 1 else f"{base}#{n}"
+            key = compute_dedupe_key(
+                user_name, feed_id, item.event_uid, item.occurrence_key, discriminator
+            )
+            if self.state.get_synced_task(key) is None:
+                return key
+            n += 1
 
     def _create_task_with_project_recovery(
         self,
@@ -502,6 +605,7 @@ class SyncEngine:
             vikunja_project_id=existing.vikunja_project_id,
             vikunja_task_id=existing.vikunja_task_id,
             status="active",
+            match_text=normalize_match_text(item.title),
         )
         logger.info(
             "Updated task #%d for user=%s title=%r due=%s",
