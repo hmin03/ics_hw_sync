@@ -23,6 +23,9 @@ class SyncedTaskRecord:
     status: str
     created_at: str
     updated_at: str
+    # Normalized item title used to match items across syncs. NULL for rows
+    # written before content matching existed; backfilled on their next sync.
+    match_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,7 +55,8 @@ CREATE TABLE IF NOT EXISTS synced_tasks (
     vikunja_task_id    INTEGER NOT NULL,
     status             TEXT NOT NULL DEFAULT 'active',
     created_at         TEXT NOT NULL,
-    updated_at         TEXT NOT NULL
+    updated_at         TEXT NOT NULL,
+    match_text         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_synced_tasks_event
@@ -85,7 +89,16 @@ class StateStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.executescript(SCHEMA_SQL)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(synced_tasks)").fetchall()
+        }
+        if "match_text" not in cols:
+            self._conn.execute("ALTER TABLE synced_tasks ADD COLUMN match_text TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -137,6 +150,7 @@ class StateStore:
             status=row["status"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            match_text=row["match_text"],
         )
 
     def get_synced_task(self, dedupe_key: str) -> SyncedTaskRecord | None:
@@ -145,6 +159,24 @@ class StateStore:
             (dedupe_key,),
         ).fetchone()
         return self._row_to_record(row) if row else None
+
+    def get_tasks_for_occurrence(
+        self,
+        user_name: str,
+        feed_id: str,
+        event_uid: str,
+        occurrence_key: str,
+    ) -> list[SyncedTaskRecord]:
+        """All records (any status) for one event occurrence, oldest first."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM synced_tasks
+            WHERE user_name = ? AND feed_id = ? AND event_uid = ? AND occurrence_key = ?
+            ORDER BY created_at, item_index, rowid
+            """,
+            (user_name, feed_id, event_uid, occurrence_key),
+        ).fetchall()
+        return [self._row_to_record(r) for r in rows]
 
     def get_active_tasks_for_user_feed(
         self,
@@ -176,6 +208,7 @@ class StateStore:
         vikunja_project_id: int,
         vikunja_task_id: int,
         status: str = "active",
+        match_text: str | None = None,
     ) -> None:
         now = _utc_now_iso()
         self._conn.execute(
@@ -183,11 +216,14 @@ class StateStore:
             INSERT INTO synced_tasks (
                 dedupe_key, user_name, feed_id, event_uid, occurrence_key,
                 occurrence_date, item_index, content_hash,
-                vikunja_project_id, vikunja_task_id, status, created_at, updated_at
+                vikunja_project_id, vikunja_task_id, status, created_at, updated_at,
+                match_text
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(dedupe_key) DO UPDATE SET
                 occurrence_date = excluded.occurrence_date,
+                item_index = excluded.item_index,
+                match_text = COALESCE(excluded.match_text, synced_tasks.match_text),
                 content_hash = excluded.content_hash,
                 vikunja_project_id = excluded.vikunja_project_id,
                 vikunja_task_id = excluded.vikunja_task_id,
@@ -208,7 +244,19 @@ class StateStore:
                 status,
                 now,
                 now,
+                match_text,
             ),
+        )
+        self._conn.commit()
+
+    def update_match_info(self, dedupe_key: str, match_text: str, item_index: int) -> None:
+        """Record an item's current text and position without touching anything else."""
+        self._conn.execute(
+            """
+            UPDATE synced_tasks SET match_text = ?, item_index = ?
+            WHERE dedupe_key = ? AND (match_text IS NOT ? OR item_index != ?)
+            """,
+            (match_text, item_index, dedupe_key, match_text, item_index),
         )
         self._conn.commit()
 

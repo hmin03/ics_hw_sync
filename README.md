@@ -9,6 +9,7 @@ Polls configured iCalendar (`.ics`) feeds, extracts homework assignments from ev
 - **Per-user Vikunja projects:** Each user in `config.yaml` has their own Vikunja `project_name` (resolved via API, with optional auto-creation) and `api_token`.
 - **Calendar tagging:** Automatically creates/reuses a Vikunja label matching the ICS `X-WR-CALNAME` (or optional `feed.label` override) and attaches it to every task.
 - **Teacher update propagation:** Detects description edits, date reschedules, added bullets, and removed/cancelled homework (`mark_cancelled`, `delete`, or `ignore`), while preserving user-set fields and completed tasks.
+- **Content-based item matching:** Homework items are matched to existing tasks by their text (tolerant of small edits like a changed page number), not by bullet position, so inserting, removing, or reordering bullets only creates or cancels the items that actually changed. Databases from earlier versions are upgraded automatically on the first sync.
 - **Systemd daemon:** Runs on a configurable polling interval with graceful `SIGTERM`/`SIGINT` shutdown and `ETag`/`If-Modified-Since` caching.
 
 ## Installation
