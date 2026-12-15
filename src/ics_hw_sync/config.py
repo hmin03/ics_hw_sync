@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class PollingConfig(BaseModel):
     interval_seconds: int = Field(default=900, ge=10)
     lookahead_days: int = Field(default=30, ge=1, le=365)
+    # How many days back from today each sync looks. Homework older than this
+    # is left alone: never re-processed, updated, or marked cancelled.
+    lookback_days: int = Field(default=14, ge=0, le=365)
     timezone: str = "America/Chicago"
     request_timeout_seconds: int = Field(default=20, ge=1, le=300)
 

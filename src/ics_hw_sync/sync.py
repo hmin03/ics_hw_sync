@@ -168,6 +168,7 @@ class SyncEngine:
         tz = ZoneInfo(self.config.polling.timezone)
         today = today_override or datetime.now(tz).date()
         window_end = today + timedelta(days=self.config.polling.lookahead_days)
+        rolling_start = today - timedelta(days=self.config.polling.lookback_days)
 
         user_cutoffs: dict[str, date] = {}
         new_users: set[str] = set()
@@ -184,6 +185,13 @@ class SyncEngine:
             else:
                 user_cutoffs[user.name] = existing_cutoff
 
+        # Each user's sync window runs from the later of their first-run cutoff
+        # and the rolling lookback start, through the lookahead end. Homework
+        # outside it is left alone: not re-processed, updated, or cancelled.
+        user_window_starts = {
+            name: max(cutoff, rolling_start) for name, cutoff in user_cutoffs.items()
+        }
+
         summary = SyncSummary()
 
         for feed in self.config.feeds:
@@ -197,7 +205,20 @@ class SyncEngine:
 
             # Bypass 304 cache if any subscribed user is on their first run or in dry-run mode
             use_cache = not dry_run and not any(u.name in new_users for u in subscribed_users)
+            min_window_start = min(user_window_starts[u.name] for u in subscribed_users)
+            window_key = f"{min_window_start.isoformat()}/{window_end.isoformat()}"
             cache = self.state.get_feed_cache(feed.id) if use_cache else None
+            if cache is not None and cache.window_key != window_key:
+                # The window moved since the cached copy was processed (a new day
+                # or a config change). Fetch the full feed so events that just
+                # entered the lookahead are picked up even if the feed is unchanged.
+                logger.debug(
+                    "Sync window for feed %r moved to %s; bypassing HTTP cache",
+                    feed.id,
+                    window_key,
+                )
+                cache = None
+                use_cache = False
 
             try:
                 fetch_res = self.fetcher.fetch(
@@ -218,7 +239,6 @@ class SyncEngine:
                 continue
 
             assert fetch_res.content is not None
-            min_window_start = min(user_cutoffs[u.name] for u in subscribed_users)
 
             try:
                 parsed = parse_ics_homework(
@@ -243,8 +263,10 @@ class SyncEngine:
 
             feed_had_user_error = False
             for user in subscribed_users:
-                user_cutoff = user_cutoffs[user.name]
-                user_items = [it for it in parsed.items if it.occurrence_date >= user_cutoff]
+                user_window_start = user_window_starts[user.name]
+                user_items = [
+                    it for it in parsed.items if it.occurrence_date >= user_window_start
+                ]
                 try:
                     if dry_run:
                         self._sync_user_feed_dry_run(
@@ -261,8 +283,9 @@ class SyncEngine:
                             feed=feed,
                             label_title=label_title,
                             items=user_items,
-                            window_start=user_cutoff,
+                            window_start=user_window_start,
                             window_end=window_end,
+                            single_event_dates=parsed.single_event_dates,
                             summary=summary,
                         )
                 except Exception as exc:
@@ -272,7 +295,9 @@ class SyncEngine:
                     summary.errors.append(msg)
 
             if not dry_run and not feed_had_user_error:
-                self.state.set_feed_cache(feed.id, fetch_res.etag, fetch_res.last_modified)
+                self.state.set_feed_cache(
+                    feed.id, fetch_res.etag, fetch_res.last_modified, window_key=window_key
+                )
 
         if not dry_run:
             for user_name in new_users:
@@ -342,6 +367,7 @@ class SyncEngine:
         items: list[ExtractedHomework],
         window_start: date,
         window_end: date,
+        single_event_dates: dict[str, date] | None = None,
         summary: SyncSummary,
     ) -> None:
         user_name = resolved.config.name
@@ -445,7 +471,8 @@ class SyncEngine:
                 summary=summary,
             )
 
-        # Detect homework items removed or cancelled by the teacher within the active window
+        # Detect homework items removed or cancelled by the teacher within the
+        # active window. Anything outside the window is left alone.
         active_records = self.state.get_active_tasks_for_user_feed(
             user_name, feed.id, min_occurrence_date=window_start
         )
@@ -455,6 +482,12 @@ class SyncEngine:
                 continue
             if rec.dedupe_key in seen_keys:
                 continue
+            if rec.occurrence_key == "single" and single_event_dates:
+                moved_to = single_event_dates.get(rec.event_uid)
+                if moved_to is not None and not (window_start <= moved_to <= window_end):
+                    # The event still exists but was rescheduled outside the
+                    # window; it will be matched again once it is back inside.
+                    continue
             self._handle_removed_task(resolved=resolved, record=rec, summary=summary)
 
     def _match_occurrence(

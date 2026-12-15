@@ -5,6 +5,7 @@
 polling:
   interval_seconds: 900        # Poll every 15 minutes
   lookahead_days: 7           # How far ahead to expand recurring/future events
+  lookback_days: 14            # How far back each sync looks; older homework is left alone
   timezone: "America/Chicago"  # Fallback timezone when an event omits TZID
   request_timeout_seconds: 20
 
