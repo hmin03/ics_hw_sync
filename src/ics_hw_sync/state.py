@@ -33,6 +33,11 @@ class FeedCacheRecord:
     feed_id: str
     etag: str | None
     last_modified: str | None
+    # The sync window the cached copy was processed for. When the window has
+    # moved (a new day, or a config change), the cache is bypassed once so
+    # events newly entering the window are picked up even if the feed itself
+    # didn't change. NULL for rows written before the rolling window existed.
+    window_key: str | None = None
 
 
 SCHEMA_SQL = """
@@ -69,7 +74,8 @@ CREATE TABLE IF NOT EXISTS feed_cache (
     feed_id       TEXT PRIMARY KEY,
     etag          TEXT,
     last_modified TEXT,
-    updated_at    TEXT NOT NULL
+    updated_at    TEXT NOT NULL,
+    window_key    TEXT
 );
 """
 
@@ -99,6 +105,12 @@ class StateStore:
         }
         if "match_text" not in cols:
             self._conn.execute("ALTER TABLE synced_tasks ADD COLUMN match_text TEXT")
+        cache_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(feed_cache)").fetchall()
+        }
+        if "window_key" not in cache_cols:
+            self._conn.execute("ALTER TABLE feed_cache ADD COLUMN window_key TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -109,7 +121,7 @@ class StateStore:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    # --- Per-user first-run cutoff ---
+    # --- Per-user first-run cutoff (a floor under the rolling sync window) ---
 
     def get_user_cutoff(self, user_name: str) -> date | None:
         row = self._conn.execute(
@@ -278,7 +290,7 @@ class StateStore:
 
     def get_feed_cache(self, feed_id: str) -> FeedCacheRecord | None:
         row = self._conn.execute(
-            "SELECT feed_id, etag, last_modified FROM feed_cache WHERE feed_id = ?",
+            "SELECT feed_id, etag, last_modified, window_key FROM feed_cache WHERE feed_id = ?",
             (feed_id,),
         ).fetchone()
         if row is None:
@@ -287,6 +299,7 @@ class StateStore:
             feed_id=row["feed_id"],
             etag=row["etag"],
             last_modified=row["last_modified"],
+            window_key=row["window_key"],
         )
 
     def set_feed_cache(
@@ -294,16 +307,18 @@ class StateStore:
         feed_id: str,
         etag: str | None,
         last_modified: str | None,
+        window_key: str | None = None,
     ) -> None:
         self._conn.execute(
             """
-            INSERT INTO feed_cache (feed_id, etag, last_modified, updated_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO feed_cache (feed_id, etag, last_modified, updated_at, window_key)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(feed_id) DO UPDATE SET
                 etag = excluded.etag,
                 last_modified = excluded.last_modified,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                window_key = excluded.window_key
             """,
-            (feed_id, etag, last_modified, _utc_now_iso()),
+            (feed_id, etag, last_modified, _utc_now_iso(), window_key),
         )
         self._conn.commit()

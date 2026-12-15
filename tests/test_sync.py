@@ -632,3 +632,175 @@ def test_upgrade_when_teacher_inserted_bullet_before_first_new_sync(tmp_path) ->
         for title, tid in old_ids.items():
             assert h.server.tasks[tid]["title"] == title
         assert "Spelling test" in h.task_ids_by_title()
+
+
+# --- Rolling sync window ---
+
+
+class CachingFetcher(StaticFetcher):
+    """Answers 304 when the caller presents the ETag of the current payload."""
+
+    def __init__(self, payloads: dict[str, bytes]) -> None:
+        super().__init__(payloads)
+        self.full_fetches = 0
+
+    def fetch(self, url: str, **kwargs: Any) -> FetchResult:
+        body = self.payloads[url]
+        etag = f'"{hash(body)}"'
+        if kwargs.get("use_cache", True) and kwargs.get("etag") == etag:
+            return FetchResult(not_modified=True, etag=etag)
+        self.full_fetches += 1
+        return FetchResult(not_modified=False, content=body, etag=etag)
+
+
+def _window_harness(
+    state: StateStore,
+    events: list[tuple[str, str, str, str]],
+    *,
+    lookback: int = 14,
+    lookahead: int = 30,
+    fetcher_cls: type[StaticFetcher] = StaticFetcher,
+) -> tuple[FakeVikunjaServer, StaticFetcher, SyncEngine]:
+    server = FakeVikunjaServer()
+    server.add_user("alex", token="tk_alex")
+    server.add_user("parent")
+    server.add_project("tk_alex", "Alex HW")
+    fetcher = fetcher_cls({FEED_URL: _make_ics(events)})
+    data = _single_user_config().model_dump()
+    data["polling"]["lookback_days"] = lookback
+    data["polling"]["lookahead_days"] = lookahead
+    cfg = AppConfig.model_validate(data)
+    engine = SyncEngine(
+        cfg,
+        state,
+        fetcher=fetcher,
+        client_factory=lambda u: server.make_client(
+            cfg.vikunja.url, cfg.vikunja.effective_token(u)
+        ),
+    )
+    return server, fetcher, engine
+
+
+def _titles(server: FakeVikunjaServer) -> set[str]:
+    return {t["title"] for t in server.tasks.values()}
+
+
+def test_lookback_defaults_to_14_days() -> None:
+    assert _make_config().polling.lookback_days == 14
+
+
+def test_homework_older_than_lookback_is_left_alone() -> None:
+    old = ("ev-old", "20261202", "Class", "HW: Old worksheet")
+    recent = ("ev-recent", "20261220", "Class", "HW: Recent worksheet")
+    with StateStore(":memory:") as state:
+        server, fetcher, engine = _window_harness(state, [old, recent])
+        s = engine.run_once(today_override=date(2026, 12, 1))
+        assert s.created == 2
+
+        # Four weeks later the Dec 2 event is outside the 14-day lookback.
+        # The teacher deletes it and edits the recent one: only the recent one changes.
+        later = date(2026, 12, 29)
+        fetcher.payloads[FEED_URL] = _make_ics(
+            [("ev-recent", "20261220", "Class", "HW: Recent worksheet v2")]
+        )
+        s = engine.run_once(today_override=later)
+        assert s.errors == []
+        assert (s.cancelled, s.deleted, s.updated) == (0, 0, 1)
+        assert _titles(server) == {"Old worksheet", "Recent worksheet v2"}
+
+        # Editing the old event later doesn't touch its task either.
+        fetcher.payloads[FEED_URL] = _make_ics(
+            [("ev-old", "20261202", "Class", "HW: Old worksheet edited"), recent]
+        )
+        s = engine.run_once(today_override=later)
+        assert (s.created, s.updated, s.cancelled) == (0, 1, 0)
+        assert "Old worksheet" in _titles(server)
+        assert "Old worksheet edited" not in _titles(server)
+
+
+def test_removal_inside_lookback_is_still_cancelled() -> None:
+    ev = ("ev-1", "20261220", "Class", "HW: Worksheet")
+    with StateStore(":memory:") as state:
+        server, fetcher, engine = _window_harness(state, [ev])
+        engine.run_once(today_override=date(2026, 12, 15))
+        fetcher.payloads[FEED_URL] = _make_ics([])
+        s = engine.run_once(today_override=date(2026, 12, 29))  # Dec 20 is 9 days back
+        assert s.cancelled == 1
+        assert _titles(server) == {"[Cancelled] Worksheet"}
+
+
+def test_event_rescheduled_beyond_lookahead_is_not_cancelled() -> None:
+    with StateStore(":memory:") as state:
+        server, fetcher, engine = _window_harness(
+            state, [("ev-1", "20261203", "Class", "HW: Project")], lookahead=7
+        )
+        engine.run_once(today_override=date(2026, 12, 1))
+        (task_id,) = server.tasks
+
+        # Teacher pushes the event out to Dec 20, past the 7-day lookahead
+        fetcher.payloads[FEED_URL] = _make_ics([("ev-1", "20261220", "Class", "HW: Project")])
+        s = engine.run_once(today_override=date(2026, 12, 1))
+        assert (s.cancelled, s.created, s.updated) == (0, 0, 0)
+        assert server.tasks[task_id]["title"] == "Project"
+
+        # Once it comes back into the window, the same task picks up the new date
+        s = engine.run_once(today_override=date(2026, 12, 15))
+        assert (s.created, s.updated, s.cancelled) == (0, 1, 0)
+        assert list(server.tasks) == [task_id]
+        assert server.tasks[task_id]["due_date"].startswith("2026-12-21")
+
+
+def test_unchanged_feed_still_picks_up_events_entering_lookahead() -> None:
+    far = ("ev-far", "20261210", "Class", "HW: Essay")
+    with StateStore(":memory:") as state:
+        server, fetcher, engine = _window_harness(
+            state, [far], lookahead=7, fetcher_cls=CachingFetcher
+        )
+        s = engine.run_once(today_override=date(2026, 12, 1))
+        assert s.created == 0  # Dec 10 is beyond the 7-day lookahead
+
+        # Same day, unchanged feed: the HTTP cache is used
+        s = engine.run_once(today_override=date(2026, 12, 1))
+        assert s.feeds_skipped_not_modified == 1
+
+        # Next days: the feed never changed, but the window moved, so it's re-read
+        s = engine.run_once(today_override=date(2026, 12, 3))
+        assert s.feeds_skipped_not_modified == 0
+        assert s.created == 1
+        assert _titles(server) == {"Essay"}
+
+        s = engine.run_once(today_override=date(2026, 12, 3))
+        assert s.feeds_skipped_not_modified == 1
+        assert fetcher.full_fetches == 2
+
+
+def test_upgrade_with_old_cutoff_and_feed_cache(tmp_path) -> None:
+    """A database from before the rolling window keeps its tasks and syncs cleanly."""
+    import sqlite3
+
+    db = tmp_path / "state.db"
+    with StateStore(":memory:") as placeholder:
+        h = _Harness(placeholder, "Math worksheet", "Reading log")
+    old_ids = _write_legacy_db(db, h.server, "Math worksheet", "Reading log")  # event on Dec 2
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE feed_cache (feed_id TEXT PRIMARY KEY, etag TEXT, "
+        "last_modified TEXT, updated_at TEXT NOT NULL)"
+    )
+    conn.execute("INSERT INTO feed_cache VALUES ('science', '\"stale\"', NULL, 'x')")
+    conn.commit()
+    conn.close()
+
+    with StateStore(db) as state:
+        assert state.get_feed_cache("science").window_key is None
+        h.engine.state = state
+        # A month later the teacher has deleted the Dec 2 event entirely
+        h.fetcher.payloads[FEED_URL] = _make_ics(
+            [("ev-2", "20270105", "Class", "HW: New unit")]
+        )
+        s = h.engine.run_once(today_override=date(2027, 1, 4))
+        assert s.errors == []
+        assert (s.created, s.cancelled, s.deleted) == (1, 0, 0)
+        for title, tid in old_ids.items():
+            assert h.server.tasks[tid]["title"] == title
+        assert state.get_feed_cache("science").window_key == "2026-12-21/2027-02-03"

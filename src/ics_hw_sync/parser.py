@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -43,6 +43,10 @@ class ParsedCalendar:
     calendar_name: str | None
     timezone_name: str | None
     items: list[ExtractedHomework]
+    # Current date of every non-recurring, non-cancelled event in the whole
+    # file, keyed by UID. Lets the sync tell "event moved outside the sync
+    # window" apart from "event deleted".
+    single_event_dates: dict[str, date] = field(default_factory=dict)
 
 
 def normalize_description(raw: str) -> str:
@@ -236,6 +240,18 @@ def parse_ics_homework(
         if count > 1:
             recurring_uids.add(uid)
 
+    single_event_dates: dict[str, date] = {}
+    for comp in cal.walk("VEVENT"):
+        uid = str(comp.get("UID", "")).strip()
+        dtstart_prop = comp.get("DTSTART")
+        if not uid or uid in recurring_uids or dtstart_prop is None:
+            continue
+        if str(comp.get("STATUS", "")).strip().upper() == "CANCELLED":
+            continue
+        single_event_dates[uid], _ = _to_occurrence_and_due_utc(
+            dtstart_prop.dt, cal_tz, default_due_hour
+        )
+
     start_dt = datetime.combine(window_start, time.min, tzinfo=cal_tz)
     end_dt = datetime.combine(window_end, time.max, tzinfo=cal_tz)
 
@@ -315,4 +331,5 @@ def parse_ics_homework(
         calendar_name=calendar_name,
         timezone_name=tz_name,
         items=extracted,
+        single_event_dates=single_event_dates,
     )
