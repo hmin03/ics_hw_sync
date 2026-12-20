@@ -1,6 +1,6 @@
 [Unit]
 Description=ICS Homework to Vikunja Sync Service
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]

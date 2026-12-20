@@ -76,6 +76,22 @@ nlp:
   use_extracted_due_dates: true          # Resolve phrases like "due Wednesday" / "due Friday"
   stated_due_date_offset_days: -1        # Shift stated due dates to the prior day
 
+# Local LLM fallback (Ollama) for descriptions the rules above find ambiguous.
+# Clean descriptions never touch the model. Flagged ones are sent once and cached by a
+# hash of the text; if Ollama is down, the rule-based result is used. See README.
+llm:
+  enabled: false
+  base_url: "http://localhost:11434"     # Ollama API (the Docker container in deploy/ollama)
+  model: "qwen3.5:2b"                    # Try "qwen3.5:4b" if entries are misread
+  num_thread: 6                          # One per physical core (i5-10500T has 6)
+  num_ctx: 4096
+  keep_alive: "30m"                      # Keep the model loaded between descriptions
+  timeout_seconds: 180                   # CPU-only inference can take 10-30 s per entry
+  ambiguity_threshold: 2                 # Lower = more entries go to the model
+  max_items_per_event: 6
+  long_item_words: 30
+  max_calls_per_sync: 20                 # Uncached calls per sync; the rest retry next time
+
 # ICS feeds. Use the public iCal URL of each Google Calendar (note the %40 before group.calendar.google.com).
 feeds:
   - id: "social-studies"

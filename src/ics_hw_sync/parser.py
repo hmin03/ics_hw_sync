@@ -13,9 +13,11 @@ import recurring_ical_events
 from bs4 import BeautifulSoup
 from icalendar import Calendar
 
+from .ambiguity import RuleItem
 from .config import ExtractionConfig
 
 if TYPE_CHECKING:
+    from .llm import LLMExtractor
     from .nlp import SpacyNLPExtractor
 
 logger = logging.getLogger(__name__)
@@ -212,6 +214,7 @@ def parse_ics_homework(
     default_due_hour: int,
     extraction_config: ExtractionConfig,
     nlp_extractor: SpacyNLPExtractor | None = None,
+    llm_extractor: LLMExtractor | None = None,
 ) -> ParsedCalendar:
     """Parse an ICS payload and extract homework items within [window_start, window_end]."""
     cal = Calendar.from_ical(raw_ics)
@@ -278,32 +281,52 @@ def parse_ics_homework(
         summary = str(event.get("SUMMARY", "") or "").strip()
         cleaned_desc = normalize_description(raw_desc)
         hw_items = extract_homework_items(cleaned_desc, extraction_config)
-        if not hw_items:
+        if not hw_items and llm_extractor is None:
             continue
 
         occurrence_key = occ_date.isoformat() if uid in recurring_uids else "single"
 
+        # Stated due dates are unadjusted here; the offset is applied below.
         if nlp_extractor is not None:
-            deliverables = nlp_extractor.split_deliverables(
-                items=hw_items,
-                event_date=occ_date,
-            )
-            item_specs: list[tuple[str, str]] = []
-            for d in deliverables:
-                if d.due_date is not None and nlp_extractor.nlp_config.use_extracted_due_dates:
-                    adjusted_due = d.due_date + timedelta(
-                        days=nlp_extractor.nlp_config.stated_due_date_offset_days
-                    )
-                    if adjusted_due < occ_date:
-                        adjusted_due = occ_date
-                    _, item_due_utc = _to_occurrence_and_due_utc(
-                        adjusted_due, cal_tz, default_due_hour
-                    )
-                else:
-                    item_due_utc = due_utc
-                item_specs.append((d.title, item_due_utc))
+            use_stated = nlp_extractor.nlp_config.use_extracted_due_dates
+            offset_days = nlp_extractor.nlp_config.stated_due_date_offset_days
+            rule_items = [
+                RuleItem(title=d.title, due_date=d.due_date if use_stated else None)
+                for d in nlp_extractor.split_deliverables(items=hw_items, event_date=occ_date)
+            ]
         else:
-            item_specs = [(title, due_utc) for title in hw_items]
+            offset_days = (
+                llm_extractor.stated_due_date_offset_days if llm_extractor is not None else 0
+            )
+            rule_items = [RuleItem(title=title) for title in hw_items]
+
+        final_items = rule_items
+        if llm_extractor is not None:
+            llm_items = llm_extractor.refine(
+                description=cleaned_desc,
+                summary=summary,
+                event_date=occ_date,
+                rule_items=rule_items,
+                log_context=f"{feed_id}/{summary or uid} on {occ_date.isoformat()}",
+            )
+            if llm_items is not None:
+                final_items = llm_items
+
+        if not final_items:
+            continue
+
+        item_specs: list[tuple[str, str]] = []
+        for it in final_items:
+            if it.due_date is not None:
+                adjusted_due = it.due_date + timedelta(days=offset_days)
+                if adjusted_due < occ_date:
+                    adjusted_due = occ_date
+                _, item_due_utc = _to_occurrence_and_due_utc(
+                    adjusted_due, cal_tz, default_due_hour
+                )
+            else:
+                item_due_utc = due_utc
+            item_specs.append((it.title, item_due_utc))
 
         for idx, (hw_title, item_due_utc) in enumerate(item_specs):
             task_description = (

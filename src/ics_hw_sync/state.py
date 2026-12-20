@@ -77,6 +77,13 @@ CREATE TABLE IF NOT EXISTS feed_cache (
     updated_at    TEXT NOT NULL,
     window_key    TEXT
 );
+
+CREATE TABLE IF NOT EXISTS llm_cache (
+    cache_key   TEXT PRIMARY KEY,
+    model       TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
 """
 
 
@@ -320,5 +327,27 @@ class StateStore:
                 window_key = excluded.window_key
             """,
             (feed_id, etag, last_modified, _utc_now_iso(), window_key),
+        )
+        self._conn.commit()
+
+    # --- Local LLM extraction cache (keyed by a hash of model + prompt + description) ---
+
+    def get_llm_cache(self, cache_key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT result_json FROM llm_cache WHERE cache_key = ?", (cache_key,)
+        ).fetchone()
+        return row["result_json"] if row else None
+
+    def set_llm_cache(self, cache_key: str, model: str, result_json: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO llm_cache (cache_key, model, result_json, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                model = excluded.model,
+                result_json = excluded.result_json,
+                created_at = excluded.created_at
+            """,
+            (cache_key, model, result_json, _utc_now_iso()),
         )
         self._conn.commit()
