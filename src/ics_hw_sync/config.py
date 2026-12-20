@@ -153,6 +153,24 @@ class NLPConfig(BaseModel):
     stated_due_date_offset_days: int = Field(default=-1, ge=-14, le=14)
 
 
+class EmbeddingConfig(BaseModel):
+    """Embedding-based novelty check: flag homework text unlike anything the rules handled cleanly."""
+
+    enabled: bool = False
+    model: str = "nomic-embed-text"
+    # nomic-embed-text expects a task prefix; "clustering: " suits similarity comparisons.
+    prefix: str = "clustering: "
+    # Cosine similarity to the closest clean example below which text counts as novel.
+    novelty_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    # Weight added to the ambiguity score for novel text.
+    novelty_weight: int = Field(default=2, ge=0, le=100)
+    # Clean examples a feed needs before novelty is checked at all.
+    min_examples: int = Field(default=10, ge=1, le=10000)
+    # Oldest examples beyond this are dropped, so the set follows the teacher's current style.
+    max_examples_per_feed: int = Field(default=300, ge=1, le=100000)
+    timeout_seconds: int = Field(default=60, ge=5, le=600)
+
+
 class LLMConfig(BaseModel):
     """Local LLM (Ollama) fallback for descriptions the rule-based parser finds ambiguous."""
 
@@ -173,6 +191,7 @@ class LLMConfig(BaseModel):
     long_item_words: int = Field(default=30, ge=5, le=1000)
     # Cap on uncached LLM calls in one sync cycle; the rest use the rule-based result.
     max_calls_per_sync: int = Field(default=20, ge=0, le=10000)
+    embeddings: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
 
     @field_validator("base_url")
     @classmethod

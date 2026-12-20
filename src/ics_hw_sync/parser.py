@@ -307,6 +307,7 @@ def parse_ics_homework(
                 summary=summary,
                 event_date=occ_date,
                 rule_items=rule_items,
+                feed_id=feed_id,
                 log_context=f"{feed_id}/{summary or uid} on {occ_date.isoformat()}",
             )
             if llm_items is not None:

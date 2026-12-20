@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .ambiguity import RuleItem, score_ambiguity
 from .config import ExtractionConfig, LLMConfig
+from .embeddings import EmbeddingStore, NoveltyChecker, OllamaEmbedClient
 from .nlp import extract_relative_due_date
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,14 @@ RESPONSE_SCHEMA: dict[str, Any] = {
 _CANCEL_RE = re.compile(
     r"\b(?:cancel(?:l)?ed|no\s+(?:homework|hw)|none|postponed)\b", re.IGNORECASE
 )
+
+
+def _title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+
+
+def _same_titles(a: list[RuleItem], b: list[RuleItem]) -> bool:
+    return sorted(_title_key(i.title) for i in a) == sorted(_title_key(i.title) for i in b)
 
 
 class _Assignment(BaseModel):
@@ -174,11 +183,21 @@ class LLMExtractor:
         backend: ChatBackend | None = None,
         use_extracted_due_dates: bool = True,
         stated_due_date_offset_days: int = -1,
+        embedding_store: EmbeddingStore | None = None,
+        novelty: NoveltyChecker | None = None,
     ) -> None:
         self.config = config
         self.cache = cache
         self._owns_backend = backend is None
         self.backend: ChatBackend = backend or OllamaClient(config)
+        if novelty is None and config.embeddings.enabled:
+            novelty = NoveltyChecker(
+                config.embeddings,
+                embedding_store,
+                OllamaEmbedClient(config),
+                owns_backend=True,
+            )
+        self.novelty = novelty
         self.use_extracted_due_dates = use_extracted_due_dates
         self.stated_due_date_offset_days = stated_due_date_offset_days
         self._ignore_res = [re.compile(p, re.IGNORECASE) for p in extraction_config.ignore_patterns]
@@ -187,6 +206,8 @@ class LLMExtractor:
     def close(self) -> None:
         if self._owns_backend:
             self.backend.close()
+        if self.novelty is not None:
+            self.novelty.close()
 
     def begin_cycle(self) -> None:
         """Reset the per-sync call budget and retry a backend that was down last cycle."""
@@ -195,6 +216,8 @@ class LLMExtractor:
         # Flagged descriptions that couldn't get an LLM answer (outage, budget, bad JSON).
         # The sync skips saving the feed's HTTP cache when this grows, so they're retried.
         self.fallbacks = 0
+        if getattr(self, "novelty", None) is not None:
+            self.novelty.begin_cycle()
 
     # -- public entry point ------------------------------------------------
 
@@ -205,11 +228,34 @@ class LLMExtractor:
         summary: str,
         event_date: date,
         rule_items: list[RuleItem],
+        feed_id: str = "",
         log_context: str = "",
     ) -> list[RuleItem] | None:
         """Return LLM-extracted items for an ambiguous description, or None to keep the rules' result."""
         report = score_ambiguity(description, rule_items, event_date, self.config)
+        homework_text = "\n".join(item.title for item in rule_items)
+
+        if (
+            self.novelty is not None
+            and rule_items
+            and not report.is_ambiguous(self.config.ambiguity_threshold)
+        ):
+            novelty = self.novelty.check(feed_id, homework_text)
+            if novelty.is_novel:
+                report.add(
+                    self.config.embeddings.novelty_weight,
+                    f"unlike past clean homework for this feed (similarity "
+                    f"{novelty.similarity:.2f} < {self.config.embeddings.novelty_threshold:.2f})",
+                )
+            elif novelty.similarity is not None:
+                logger.debug(
+                    "Novelty check for %s: similarity %.2f to %d clean example(s)",
+                    log_context, novelty.similarity, novelty.examples,
+                )
+
         if not report.is_ambiguous(self.config.ambiguity_threshold):
+            if self.novelty is not None and rule_items and report.score == 0:
+                self.novelty.remember_clean(feed_id, homework_text)
             if report.reasons:
                 logger.debug(
                     "LLM skipped for %s (score %d < %d): %s",
@@ -244,6 +290,9 @@ class LLMExtractor:
             "LLM extracted %d item(s) for %s (rules had %d): %s",
             len(items), log_context, len(rule_items), [i.title for i in items],
         )
+        if self.novelty is not None and rule_items and _same_titles(items, rule_items):
+            # The rules got it right after all; learn this style as clean.
+            self.novelty.remember_clean(feed_id, homework_text)
         return items
 
     # -- internals ---------------------------------------------------------

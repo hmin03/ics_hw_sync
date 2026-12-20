@@ -78,6 +78,22 @@ CREATE TABLE IF NOT EXISTS feed_cache (
     window_key    TEXT
 );
 
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    model      TEXT NOT NULL,
+    text_hash  TEXT NOT NULL,
+    vector     BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (model, text_hash)
+);
+
+CREATE TABLE IF NOT EXISTS clean_examples (
+    feed_id    TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    text_hash  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (feed_id, model, text_hash)
+);
+
 CREATE TABLE IF NOT EXISTS llm_cache (
     cache_key   TEXT PRIMARY KEY,
     model       TEXT NOT NULL,
@@ -351,3 +367,58 @@ class StateStore:
             (cache_key, model, result_json, _utc_now_iso()),
         )
         self._conn.commit()
+
+    # --- Embeddings for the novelty check ---
+
+    def get_embedding(self, model: str, text_hash: str) -> bytes | None:
+        row = self._conn.execute(
+            "SELECT vector FROM embedding_cache WHERE model = ? AND text_hash = ?",
+            (model, text_hash),
+        ).fetchone()
+        return bytes(row["vector"]) if row else None
+
+    def set_embedding(self, model: str, text_hash: str, vector: bytes) -> None:
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO embedding_cache (model, text_hash, vector, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (model, text_hash, vector, _utc_now_iso()),
+        )
+        self._conn.commit()
+
+    def add_clean_example(
+        self, feed_id: str, model: str, text_hash: str, max_examples: int
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO clean_examples (feed_id, model, text_hash, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(feed_id, model, text_hash) DO UPDATE SET created_at = excluded.created_at
+            """,
+            (feed_id, model, text_hash, _utc_now_iso()),
+        )
+        self._conn.execute(
+            """
+            DELETE FROM clean_examples
+            WHERE feed_id = ? AND model = ? AND rowid NOT IN (
+                SELECT rowid FROM clean_examples
+                WHERE feed_id = ? AND model = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (feed_id, model, feed_id, model, max_examples),
+        )
+        self._conn.commit()
+
+    def get_clean_example_vectors(self, feed_id: str, model: str) -> list[bytes]:
+        rows = self._conn.execute(
+            """
+            SELECT e.vector FROM clean_examples c
+            JOIN embedding_cache e ON e.model = c.model AND e.text_hash = c.text_hash
+            WHERE c.feed_id = ? AND c.model = ?
+            """,
+            (feed_id, model),
+        ).fetchall()
+        return [bytes(r["vector"]) for r in rows]
