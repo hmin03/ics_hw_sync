@@ -91,6 +91,16 @@ llm:
   max_items_per_event: 6
   long_item_words: 30
   max_calls_per_sync: 20                 # Uncached calls per sync; the rest retry next time
+  # Embedding novelty check: also send homework the rules would accept but that looks
+  # unlike anything this feed's rules have handled cleanly before. Needs
+  # `ollama pull nomic-embed-text` (274 MB). See README.
+  embeddings:
+    enabled: false
+    model: "nomic-embed-text"
+    novelty_threshold: 0.75              # Lower = fewer entries counted as novel
+    novelty_weight: 2                    # Added to the ambiguity score when novel
+    min_examples: 10                     # Clean examples a feed needs before checking
+    max_examples_per_feed: 300
 
 # ICS feeds. Use the public iCal URL of each Google Calendar (note the %40 before group.calendar.google.com).
 feeds:

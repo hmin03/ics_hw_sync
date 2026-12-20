@@ -72,6 +72,11 @@ Each event gets an ambiguity score from these checks. When the score reaches `ll
 | Long item | 1 | one item over `long_item_words` (default 30) words |
 | Several sentences in one item | 1 | "Read the article. Then write a paragraph..." |
 
+**Embedding novelty check (optional).** With `llm.embeddings.enabled: true`, the sync also embeds each event's homework text with `nomic-embed-text` (274 MB, well under a second per entry on CPU) and compares it with that feed's past *clean* homework: entries that scored 0, plus entries where the LLM agreed with the rules. If the closest match is below `novelty_threshold` (cosine similarity, default 0.75), `novelty_weight` (default 2) is added to the score, which sends it to the LLM. This catches a teacher's new or unusual phrasing that the fixed checks miss, and it adapts to each teacher's style over time.
+- Novelty is only checked once a feed has `min_examples` (default 10) clean examples, so it takes a couple of weeks of syncs to warm up. A `--dry-run` starts with an empty database, so it rarely shows novelty flags.
+- Examples are stored per feed in the state database. The newest `max_examples_per_feed` are kept, so the set follows the teacher's current style.
+- If the embedding model is unavailable, the sync logs a warning and uses the fixed checks only.
+
 Every flagged entry is logged at `INFO` with its score and reasons (`Ambiguous description math/Math 7 on 2026-12-01 (score 2): trigger words: or`), and entries that scored below the threshold are logged at `DEBUG`, so you can tune the threshold on your own calendars with `--dry-run`.
 
 ### How the model is used
@@ -102,16 +107,17 @@ These steps target a CPU-only box like an Intel Core i5-10500T. Its UHD 630 grap
    docker run -d --name ollama --restart unless-stopped \
      -p 127.0.0.1:11434:11434 \
      -v ollama:/root/.ollama \
-     -e OLLAMA_KEEP_ALIVE=30m -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=1 \
+     -e OLLAMA_KEEP_ALIVE=30m -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_MAX_LOADED_MODELS=2 \
      ollama/ollama:latest
    ```
 
    The port is bound to `127.0.0.1`, so only this machine can reach the API. The `ollama` volume keeps downloaded models across container upgrades.
 
-3. **Pull the model** (about a 2.7 GB download):
+3. **Pull the model** (about a 2.7 GB download), plus the embedding model if you'll use the novelty check:
 
    ```bash
    docker exec ollama ollama pull qwen3.5:2b
+   docker exec ollama ollama pull nomic-embed-text   # optional, 274 MB
    ```
 
 4. **Check that it answers** (the first request loads the model into RAM and is slower):
@@ -133,6 +139,8 @@ These steps target a CPU-only box like an Intel Core i5-10500T. Its UHD 630 grap
      base_url: "http://localhost:11434"
      model: "qwen3.5:2b"
      num_thread: 6        # one per physical core
+     embeddings:
+       enabled: true      # optional novelty check
    ```
 
    If the sync itself runs in a container on the same Compose network, use `http://ollama:11434` instead.

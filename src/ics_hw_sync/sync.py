@@ -108,12 +108,17 @@ class SyncEngine:
                 config.llm,
                 config.extraction,
                 cache=state,
+                embedding_store=state,
                 use_extracted_due_dates=config.nlp.use_extracted_due_dates,
                 stated_due_date_offset_days=config.nlp.stated_due_date_offset_days,
             )
             logger.info(
                 "Local LLM fallback enabled: model %r at %s", config.llm.model, config.llm.base_url
             )
+            if config.llm.embeddings.enabled:
+                logger.info(
+                    "Embedding novelty check enabled: model %r", config.llm.embeddings.model
+                )
         else:
             self.llm_extractor = None
         self._users: dict[str, ResolvedUser] = {}
