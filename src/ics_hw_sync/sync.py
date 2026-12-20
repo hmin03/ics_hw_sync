@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from .config import AppConfig, FeedConfig, VikunjaUserConfig
 from .fetcher import ICSFetcher
 from .matching import MatchResult, match_items_to_records, normalize_match_text
+from .llm import LLMExtractor
 from .nlp import SpacyNLPExtractor
 from .parser import ExtractedHomework, parse_ics_homework
 from .state import StateStore, SyncedTaskRecord
@@ -84,6 +85,7 @@ class SyncEngine:
         fetcher: ICSFetcher | None = None,
         client_factory: Callable[[VikunjaUserConfig], VikunjaClient] | None = None,
         nlp_extractor: SpacyNLPExtractor | None = None,
+        llm_extractor: LLMExtractor | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -98,6 +100,22 @@ class SyncEngine:
             self.nlp_extractor = SpacyNLPExtractor(config.nlp, config.extraction)
         else:
             self.nlp_extractor = None
+        self._owns_llm = llm_extractor is None
+        if llm_extractor is not None:
+            self.llm_extractor: LLMExtractor | None = llm_extractor
+        elif config.llm.enabled:
+            self.llm_extractor = LLMExtractor(
+                config.llm,
+                config.extraction,
+                cache=state,
+                use_extracted_due_dates=config.nlp.use_extracted_due_dates,
+                stated_due_date_offset_days=config.nlp.stated_due_date_offset_days,
+            )
+            logger.info(
+                "Local LLM fallback enabled: model %r at %s", config.llm.model, config.llm.base_url
+            )
+        else:
+            self.llm_extractor = None
         self._users: dict[str, ResolvedUser] = {}
 
     def _default_client_factory(self, user: VikunjaUserConfig) -> VikunjaClient:
@@ -110,6 +128,8 @@ class SyncEngine:
     def close(self) -> None:
         if self._owns_fetcher:
             self.fetcher.close()
+        if self._owns_llm and self.llm_extractor is not None:
+            self.llm_extractor.close()
         for resolved in self._users.values():
             resolved.client.close()
         self._users.clear()
@@ -164,6 +184,8 @@ class SyncEngine:
         """Execute a single sync pass across all enabled feeds and configured users."""
         if not dry_run and not self._users:
             self.initialize_users()
+        if self.llm_extractor is not None:
+            self.llm_extractor.begin_cycle()
 
         tz = ZoneInfo(self.config.polling.timezone)
         today = today_override or datetime.now(tz).date()
@@ -240,6 +262,7 @@ class SyncEngine:
 
             assert fetch_res.content is not None
 
+            llm_fallbacks_before = self.llm_extractor.fallbacks if self.llm_extractor else 0
             try:
                 parsed = parse_ics_homework(
                     fetch_res.content,
@@ -251,6 +274,7 @@ class SyncEngine:
                     default_due_hour=self.config.vikunja.default_due_hour,
                     extraction_config=self.config.extraction,
                     nlp_extractor=self.nlp_extractor,
+                    llm_extractor=self.llm_extractor,
                 )
             except Exception as exc:
                 msg = f"Failed to parse feed {feed.id!r}: {exc}"
@@ -294,7 +318,17 @@ class SyncEngine:
                     logger.error(msg)
                     summary.errors.append(msg)
 
-            if not dry_run and not feed_had_user_error:
+            llm_fell_back = (
+                self.llm_extractor is not None
+                and self.llm_extractor.fallbacks > llm_fallbacks_before
+            )
+            if llm_fell_back:
+                logger.info(
+                    "Feed %r used rule-based results for some ambiguous entries; "
+                    "it will be re-read next sync to retry the LLM",
+                    feed.id,
+                )
+            if not dry_run and not feed_had_user_error and not llm_fell_back:
                 self.state.set_feed_cache(
                     feed.id, fetch_res.etag, fetch_res.last_modified, window_key=window_key
                 )

@@ -153,6 +153,36 @@ class NLPConfig(BaseModel):
     stated_due_date_offset_days: int = Field(default=-1, ge=-14, le=14)
 
 
+class LLMConfig(BaseModel):
+    """Local LLM (Ollama) fallback for descriptions the rule-based parser finds ambiguous."""
+
+    enabled: bool = False
+    base_url: str = "http://localhost:11434"
+    model: str = "qwen3.5:2b"
+    timeout_seconds: int = Field(default=180, ge=5, le=1800)
+    # CPU threads for inference. One per physical core is usually fastest.
+    num_thread: int | None = Field(default=None, ge=1, le=256)
+    num_ctx: int = Field(default=4096, ge=512, le=131072)
+    # How long Ollama keeps the model loaded after a request (Ollama duration string).
+    keep_alive: str = "30m"
+    # A description goes to the LLM when its ambiguity score reaches this value.
+    ambiguity_threshold: int = Field(default=2, ge=1, le=100)
+    # More rule-based items than this from one event counts as an odd count.
+    max_items_per_event: int = Field(default=6, ge=1, le=100)
+    # A single item longer than this many words counts as unstructured text.
+    long_item_words: int = Field(default=30, ge=5, le=1000)
+    # Cap on uncached LLM calls in one sync cycle; the rest use the rule-based result.
+    max_calls_per_sync: int = Field(default=20, ge=0, le=10000)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, v: str) -> str:
+        v = v.strip().rstrip("/")
+        if not v.startswith(("http://", "https://")):
+            raise ValueError("llm.base_url must start with http:// or https://")
+        return v
+
+
 class FeedConfig(BaseModel):
     id: str = Field(..., min_length=1)
     name: str = Field(..., min_length=1)
@@ -188,6 +218,7 @@ class AppConfig(BaseModel):
     vikunja: VikunjaConfig
     extraction: ExtractionConfig = Field(default_factory=ExtractionConfig)
     nlp: NLPConfig = Field(default_factory=NLPConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     feeds: list[FeedConfig] = Field(..., min_length=1)
 
     @model_validator(mode="after")
